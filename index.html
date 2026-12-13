@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>BookMind AI — Ask Your Books</title>
+<style>
+  * { box-sizing: border-box; font-family: Inter, Arial, sans-serif; }
+  body { margin:0; background:#f8f7fc; color:#1c1b2e; }
+  nav { display:flex; justify-content:space-between; padding:20px 6%; background:white; }
+  .logo { font-weight:800; font-size:22px; }
+  .hero { text-align:center; padding:70px 20px 40px; }
+  .hero h1 { font-size:48px; margin:0 0 12px; }
+  .hero p { color:#666; font-size:18px; }
+  .card { background:white; max-width:680px; margin:30px auto; padding:32px; border-radius:20px; box-shadow:0 20px 50px rgba(0,0,0,.08); }
+  label { font-weight:700; display:block; text-align:left; margin:18px 0 8px; }
+  input { width:100%; padding:14px; border:1px solid #ddd; border-radius:10px; }
+  button { width:100%; margin-top:22px; padding:15px; border:0; border-radius:10px; background:#6c4cf1; color:white; font-weight:700; font-size:16px; cursor:pointer; }
+  .features { display:flex; gap:16px; justify-content:center; padding:20px; flex-wrap:wrap; }
+  .feature { background:white; padding:20px; border-radius:14px; width:210px; }
+</style>
+</head>
+<body>
+  <nav><div class="logo">📚 BookMind AI</div><div>Home&nbsp;&nbsp;Features&nbsp;&nbsp;History</div></nav>
+  <section class="hero">
+    <h1>Ask your book anything</h1>
+    <p>Upload a PDF and get answers directly from its content.</p>
+  </section>
+  <main class="card">
+    <label>Upload book (PDF)</label>
+    <input type="file" id="book" accept=".pdf,.txt,.docx">
+    <label>Your question</label>
+    <input type="text" id="question" placeholder="What is this book about?">
+    <button id="askBtn">Ask BookMind</button>
+    <p id="answer"></p>
+  </main>
+  <section class="features">
+    <div class="feature"><h3>📄 PDF Upload</h3><p>Books, notes and documents.</p></div>
+    <div class="feature"><h3>💬 Smart Answers</h3><p>Answers from your book only.</p></div>
+    <div class="feature"><h3>🕘 History</h3><p>Your questions saved.</p></div>
+  </section>
+  <script>
+    document.getElementById("askBtn").onclick = async () => {
+      const data = new FormData();
+      data.append("file", document.getElementById("book").files[0]);
+      data.append("question", document.getElementById("question").value);
+      document.getElementById("answer").textContent = "Thinking...";
+      const res = await fetch("/ask", { method: "POST", body: data });
+      const json = await res.json();
+      document.getElementById("answer").textContent = json.answer;
+    };
+    </script>
+</body>
+</html>
