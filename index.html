@@ -53,9 +53,12 @@
   </section>
 
   <section class="card hidden" id="appCard">
-    <h2>1. Upload your book (PDF / TXT / DOCX)</h2>
+    <h2>1. Upload your book (PDF / TXT / DOCX) or add a website</h2>
     <input id="file" type="file" accept=".pdf,.txt,.docx" />
     <button onclick="upload()">Upload &amp; Index</button>
+    <p class="muted" style="margin-top:16px">…or paste a website URL:</p>
+    <input id="url" type="url" placeholder="https://example.com/article" />
+    <button class="secondary" onclick="uploadUrl()">Add Website</button>
     <p class="muted" id="uploadMsg"></p>
     <ul id="docList"></ul>
 
@@ -112,6 +115,21 @@ async function upload() {
   const r = await fetch("/api/upload", { method: "POST", headers: headers(), body: form });
   const d = await r.json();
   if (!r.ok) { $("uploadMsg").textContent = d.detail || "Upload failed."; return; }
+  currentDoc = d.document_id;
+  $("uploadMsg").textContent = `Indexed "${d.filename}" — ${d.chunks} chunks, retrieval: ${d.retrieval}.`;
+  loadDocs();
+}
+
+async function uploadUrl() {
+  const url = $("url").value.trim();
+  if (!url) { $("uploadMsg").textContent = "Paste a website URL first."; return; }
+  $("uploadMsg").textContent = "Fetching website…";
+  const r = await fetch("/api/upload-url", {
+    method: "POST", headers: { ...headers(), "Content-Type": "application/json" },
+    body: JSON.stringify({ url })
+  });
+  const d = await r.json();
+  if (!r.ok) { $("uploadMsg").textContent = d.detail || "Could not add that website."; return; }
   currentDoc = d.document_id;
   $("uploadMsg").textContent = `Indexed "${d.filename}" — ${d.chunks} chunks, retrieval: ${d.retrieval}.`;
   loadDocs();

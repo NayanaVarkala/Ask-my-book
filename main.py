@@ -23,12 +23,17 @@ history in SQLite, and simple register/login with hashed passwords.
 
 import hashlib
 import io
+import ipaddress
+import socket
+import ssl
 import json
 import os
 import re
 import secrets
 import sqlite3
 from collections import Counter
+from html.parser import HTMLParser
+from urllib.parse import urlparse
 from contextlib import closing
 from pathlib import Path
 
@@ -348,18 +353,17 @@ def status():
     }
 
 
-@app.post("/api/upload")
-async def upload(file: UploadFile = File(...), user=Depends(current_user)):
-    data = await file.read()
-    text = extract_text(file.filename or "document", data)
+
+def index_document(user_id: int, filename: str, text: str) -> dict:
+    """Chunk, embed (if available), and store a document for a user."""
     if len(text.strip()) < 50:
-        raise HTTPException(400, "Could not read enough text from that file.")
+        raise HTTPException(400, "Could not read enough text from that source.")
     chunks = chunk_text(text)
     vectors = embed_texts(chunks)  # None when sentence-transformers is absent
     with closing(db()) as conn:
         cur = conn.execute(
             "INSERT INTO documents (user_id, filename, full_text) VALUES (?, ?, ?)",
-            (user["id"], file.filename, text),
+            (user_id, filename, text),
         )
         document_id = cur.lastrowid
         for i, chunk in enumerate(chunks):
@@ -370,11 +374,121 @@ async def upload(file: UploadFile = File(...), user=Depends(current_user)):
         conn.commit()
     return {
         "document_id": document_id,
-        "filename": file.filename,
+        "filename": filename,
         "characters": len(text),
         "chunks": len(chunks),
         "retrieval": "embeddings" if vectors else "tfidf",
     }
+
+
+class _TextExtractor(HTMLParser):
+    """Pull readable text out of an HTML page, skipping scripts/styles/nav."""
+
+    SKIP = {"script", "style", "nav", "footer", "header", "noscript", "svg"}
+
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self._skip_depth = 0
+        self.title = ""
+        self._in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self._skip_depth += 1
+        if tag == "title":
+            self._in_title = True
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP and self._skip_depth:
+            self._skip_depth -= 1
+        if tag == "title":
+            self._in_title = False
+
+    def handle_data(self, data):
+        text = data.strip()
+        if not text:
+            return
+        if self._in_title:
+            self.title = text
+        elif not self._skip_depth:
+            self.parts.append(text)
+
+
+def _validate_public_url(url: str) -> str:
+    """Only http(s) URLs on public hosts — blocks SSRF to local/private IPs."""
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(400, "Please enter a valid http(s) website URL.")
+    host = parsed.hostname.lower()
+    if host in ("localhost",) or host.endswith(".local"):
+        raise HTTPException(400, "Local addresses are not allowed.")
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        raise HTTPException(400, "Could not resolve that website address.")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        # Block loopback/private/link-local/reserved. Note: 198.18.0.0/15 is
+        # allowed — some DNS/proxy setups resolve public sites into it.
+        blocked = (
+            ip.is_loopback or ip.is_link_local or ip.is_multicast
+            or ip in ipaddress.ip_network("10.0.0.0/8")
+            or ip in ipaddress.ip_network("172.16.0.0/12")
+            or ip in ipaddress.ip_network("192.168.0.0/16")
+            or ip in ipaddress.ip_network("100.64.0.0/10")
+            or ip in ipaddress.ip_network("0.0.0.0/8")
+            or (isinstance(ip, ipaddress.IPv6Address) and (ip.is_private or ip.is_reserved))
+        )
+        if blocked:
+            raise HTTPException(400, "Local or private addresses are not allowed.")
+    return url.strip()
+
+
+def fetch_url_text(url: str) -> tuple[str, str]:
+    """Fetch a web page (or plain-text/PDF URL) and return (title, text)."""
+    url = _validate_public_url(url)
+    headers = {"User-Agent": "AskMyBook/2.0 (+document Q&A)"}
+    for _ in range(4):  # follow redirects manually, re-validating each hop
+        try:
+            proxy = os.getenv("HTTPS_PROXY") or os.getenv("https_proxy") or os.getenv("ALL_PROXY") or os.getenv("all_proxy")
+            with httpx.Client(trust_env=False, proxy=proxy or None, verify=ssl.create_default_context()) as client:
+                resp = client.get(url, headers=headers, timeout=20, follow_redirects=False)
+        except httpx.HTTPError:
+            raise HTTPException(400, "Could not fetch that website. Check the URL and try again.")
+        if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+            url = _validate_public_url(str(httpx.URL(url).join(resp.headers["location"])))
+            continue
+        break
+    if resp.status_code != 200:
+        raise HTTPException(400, f"That website returned HTTP {resp.status_code}.")
+    if len(resp.content) > 5_000_000:
+        raise HTTPException(400, "That page is too large (over 5 MB).")
+    content_type = resp.headers.get("content-type", "").lower()
+    if "pdf" in content_type or url.lower().endswith(".pdf"):
+        return url, extract_text("page.pdf", resp.content)
+    if "html" in content_type or resp.text.lstrip().startswith("<"):
+        parser = _TextExtractor()
+        parser.feed(resp.text)
+        return (parser.title or url), "\n".join(parser.parts)
+    return url, resp.text
+
+
+class UrlIn(BaseModel):
+    url: str
+
+
+@app.post("/api/upload-url")
+def upload_url(body: UrlIn, user=Depends(current_user)):
+    title, text = fetch_url_text(body.url)
+    return index_document(user["id"], title, text)
+
+
+@app.post("/api/upload")
+async def upload(file: UploadFile = File(...), user=Depends(current_user)):
+    data = await file.read()
+    text = extract_text(file.filename or "document", data)
+    return index_document(user["id"], file.filename, text)
 
 
 @app.get("/api/documents")

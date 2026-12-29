@@ -1,6 +1,6 @@
 # AskMyBook — Ask Your Book
 
-A document Q&A web app: upload a PDF, TXT, or DOCX book/document and ask
+A document Q&A web app: upload a PDF, TXT, or DOCX book/document — or paste a website URL — and ask
 questions about it. Answers are grounded in the document's own text using
 retrieval-augmented generation (RAG), with study tools on top — summary,
 quiz, and flashcards.
@@ -80,6 +80,7 @@ still works — answers are extractive and labeled as such. Check
 | POST | `/api/login` | Log in, returns token |
 | GET | `/api/status` | LLM configured? embeddings available? |
 | POST | `/api/upload` | Upload PDF/TXT/DOCX, chunk + index it |
+| POST | `/api/upload-url` | Fetch a website URL, extract its text, chunk + index it |
 | GET | `/api/documents` | Your uploaded documents |
 | POST | `/api/ask` | Ask a question (`document_id`, `question`) |
 | GET | `/api/documents/{id}/summary` | Extractive summary + keywords |
