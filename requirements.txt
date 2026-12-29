@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+python-multipart
+PyPDF2
+python-docx
+scikit-learn
+numpy
+httpx
+# Optional, for semantic embeddings instead of TF-IDF retrieval:
+# sentence-transformers
