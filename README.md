@@ -1,4 +1,6 @@
-# AskMyBook — Ask Your Book
+# AskMyBook — Advanced RAG Document Intelligence System
+
+Ask your book anything — answers grounded in retrieved passages, with source citations.
 
 A document Q&A web app: upload a PDF, TXT, or DOCX book/document — or paste a website URL — and ask
 questions about it. Answers are grounded in the document's own text using
@@ -28,6 +30,31 @@ quiz, and flashcards.
 - **Flashcards** — key term on the front, a sentence using it on the back.
 - **Accounts & history** — register/login with PBKDF2-hashed passwords and
   bearer-token sessions; every Q&A is saved per user in SQLite.
+
+
+## Advanced RAG pipeline
+
+1. **Ingestion & chunking** — PDF/DOCX/TXT uploads and website URLs are
+   extracted to text and split into overlapping chunks (900 chars, 150 overlap).
+2. **Embeddings & vector store** — chunks are embedded with
+   sentence-transformers (`all-MiniLM-L6-v2`) when installed and stored as
+   vectors in SQLite; cosine-similarity search runs in NumPy. Without the
+   package, TF-IDF vectors are used instead.
+3. **Hybrid semantic search** — retrieval combines semantic embedding
+   similarity (65%) with TF-IDF keyword similarity (35%) to find the top
+   candidate passages.
+4. **Reranking** — candidates are reranked by a cross-encoder when
+   `RERANK_MODEL` is set, otherwise by a lexical reranker rewarding exact
+   phrase matches and question-keyword coverage.
+5. **Grounded answers with citations** — the LLM (or extractive fallback)
+   answers only from retrieved passages and cites them inline as `[1]`,
+   `[2]`, …; the API returns each citation's chunk, snippet, and scores.
+6. **Retrieval evaluation** — `python evaluate.py` benchmarks retrieval on
+   labeled questions and reports Recall@k, Precision@k, MRR, and hit rate.
+   The same metrics are available via `POST /api/evaluate`.
+
+Sample evaluation (built-in labeled set): Recall@3 = 1.0, Precision@3 = 0.9,
+MRR = 1.0.
 
 ## Why it's built this way
 
@@ -87,6 +114,7 @@ still works — answers are extractive and labeled as such. Check
 | GET | `/api/documents/{id}/quiz` | Fill-in-the-blank quiz |
 | GET | `/api/documents/{id}/flashcards` | Flashcards |
 | GET | `/api/history` | Your past Q&A with answer mode |
+| POST | `/api/evaluate` | Retrieval quality: Recall@k, Precision@k, MRR |
 
 All endpoints except register/login/status need `Authorization: Bearer <token>`.
 

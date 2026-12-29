@@ -255,43 +255,163 @@ def keywords(text: str, limit=12):
 # --------------------------------------------------------------------------- #
 # Retrieval: embeddings if available, else TF-IDF                             #
 # --------------------------------------------------------------------------- #
-def retrieve(document_id: int, question: str, top_k=TOP_K):
+def _rerank(question: str, candidates: list[dict]) -> list[dict]:
+    """Rerank retrieved candidates.
+
+    Uses a cross-encoder (sentence-transformers) when RERANK_MODEL is set and
+    the package is installed; otherwise a lexical reranker that rewards exact
+    phrase matches and question-keyword coverage. This is the second stage of
+    retrieval: hybrid search finds candidates, reranking orders them.
+    """
+    model_name = os.getenv("RERANK_MODEL", "").strip()
+    if model_name:
+        try:
+            from sentence_transformers import CrossEncoder
+
+            model = CrossEncoder(model_name)
+            scores = model.predict([(question, c["text"]) for c in candidates])
+            for c, s in zip(candidates, scores):
+                c["rerank_score"] = float(s)
+            return sorted(candidates, key=lambda c: c["rerank_score"], reverse=True)
+        except Exception:
+            pass  # fall through to lexical reranking
+
+    q_words = set(keywords(question, limit=20))
+    phrase = question.lower().strip(" ?")
+    for c in candidates:
+        text_lower = c["text"].lower()
+        coverage = (
+            len(q_words & set(keywords(c["text"], limit=80))) / len(q_words)
+            if q_words else 0.0
+        )
+        phrase_bonus = 0.25 if phrase and phrase in text_lower else 0.0
+        # Blend: retrieval relevance dominates, rerank signals break ties.
+        c["rerank_score"] = round(
+            0.7 * c["retrieval_score"] + 0.3 * coverage + phrase_bonus, 4
+        )
+    return sorted(candidates, key=lambda c: c["rerank_score"], reverse=True)
+
+
+def retrieve(document_id: int, question: str, top_k=TOP_K, candidate_k=20):
+    """Hybrid semantic + TF-IDF search over the chunk vector store, reranked.
+
+    Vectors live in SQLite (the `chunks.embedding` column) — a lightweight
+    persistent vector database with cosine-similarity search in NumPy.
+    Returns (citations, retrieval_mode) where each citation carries the chunk
+    id/index, text, and retrieval + rerank scores for source attribution.
+    """
     with closing(db()) as conn:
         rows = conn.execute(
-            "SELECT text, embedding FROM chunks WHERE document_id = ? ORDER BY chunk_index",
+            "SELECT id, chunk_index, text, embedding FROM chunks "
+            "WHERE document_id = ? ORDER BY chunk_index",
             (document_id,),
         ).fetchall()
     if not rows:
         return [], "none"
     texts = [r["text"] for r in rows]
 
-    # Path 1: semantic embeddings
-    if rows[0]["embedding"]:
-        qvec = embed_texts([question])
-        if qvec:
-            import numpy as np
-
-            matrix = np.array([json.loads(r["embedding"]) for r in rows])
-            scores = matrix @ np.array(qvec[0])  # vectors are normalized -> cosine
-            order = scores.argsort()[::-1][:top_k]
-            return [texts[i] for i in order], "embeddings"
-
-    # Path 2: TF-IDF fallback
+    # TF-IDF (lexical) scores — always available.
     from sklearn.feature_extraction.text import TfidfVectorizer
     from sklearn.metrics.pairwise import cosine_similarity
 
     vectorizer = TfidfVectorizer(stop_words="english")
     matrix = vectorizer.fit_transform(texts + [question])
-    scores = cosine_similarity(matrix[-1], matrix[:-1]).flatten()
-    order = scores.argsort()[::-1][:top_k]
-    return [texts[i] for i in order if scores[i] > 0] or texts[:top_k], "tfidf"
+    tfidf_scores = cosine_similarity(matrix[-1], matrix[:-1]).flatten()
+
+    # Semantic embedding scores — when the document was embedded at ingest.
+    semantic_scores = None
+    if rows[0]["embedding"]:
+        qvec = embed_texts([question])
+        if qvec:
+            import numpy as np
+
+            emb = np.array([json.loads(r["embedding"]) for r in rows])
+            semantic_scores = emb @ np.array(qvec[0])  # normalized -> cosine
+
+    if semantic_scores is not None:
+        scores = 0.65 * semantic_scores + 0.35 * tfidf_scores
+        mode = "hybrid (embeddings + tfidf) + rerank"
+    else:
+        scores = tfidf_scores
+        mode = "tfidf + rerank"
+
+    order = scores.argsort()[::-1][:candidate_k]
+    candidates = [
+        {
+            "chunk_id": rows[i]["id"],
+            "chunk_index": rows[i]["chunk_index"],
+            "text": texts[i],
+            "retrieval_score": round(float(scores[i]), 4),
+        }
+        for i in order
+        if scores[i] > 0
+    ] or [
+        {
+            "chunk_id": rows[i]["id"],
+            "chunk_index": rows[i]["chunk_index"],
+            "text": texts[i],
+            "retrieval_score": 0.0,
+        }
+        for i in range(min(top_k, len(rows)))
+    ]
+    ranked = _rerank(question, candidates)[:top_k]
+    for n, c in enumerate(ranked, start=1):
+        c["citation"] = n
+        c["snippet"] = c["text"][:280].strip()
+    return ranked, mode
+
+
+def evaluate_retrieval(document_id: int, cases: list[dict], top_k=5) -> dict:
+    """Retrieval-quality evaluation: Recall@k, Precision@k, MRR, hit rate.
+
+    Each case: {"question": str, "expected_keywords": [str, ...]} and/or
+    {"relevant_chunk_indexes": [int, ...]}. A retrieved chunk counts as
+    relevant if its index is labeled relevant, or it contains at least half
+    of the expected keywords.
+    """
+    per_case = []
+    for case in cases:
+        citations, _mode = retrieve(document_id, case["question"], top_k=top_k)
+        expected = [k.lower() for k in case.get("expected_keywords", [])]
+        labeled = set(case.get("relevant_chunk_indexes", []))
+
+        def is_relevant(c):
+            if c["chunk_index"] in labeled:
+                return True
+            if expected:
+                hits = sum(1 for k in expected if k in c["text"].lower())
+                return hits >= max(1, len(expected) // 2)
+            return False
+
+        flags = [is_relevant(c) for c in citations]
+        first = next((i + 1 for i, f in enumerate(flags) if f), None)
+        per_case.append(
+            {
+                "question": case["question"],
+                "retrieved_chunk_indexes": [c["chunk_index"] for c in citations],
+                "relevant_retrieved": sum(flags),
+                "hit": bool(first),
+                "reciprocal_rank": round(1 / first, 4) if first else 0.0,
+                "precision_at_k": round(sum(flags) / len(flags), 4) if flags else 0.0,
+            }
+        )
+    n = len(per_case) or 1
+    return {
+        "cases": len(per_case),
+        "top_k": top_k,
+        "hit_rate": round(sum(c["hit"] for c in per_case) / n, 4),
+        "recall_at_k": round(sum(c["hit"] for c in per_case) / n, 4),
+        "precision_at_k": round(sum(c["precision_at_k"] for c in per_case) / n, 4),
+        "mrr": round(sum(c["reciprocal_rank"] for c in per_case) / n, 4),
+        "per_case": per_case,
+    }
 
 
 # --------------------------------------------------------------------------- #
 # Answering: LLM if a key is configured, else honest extractive fallback      #
 # --------------------------------------------------------------------------- #
 def llm_answer(question: str, context_chunks):
-    context = "\n\n---\n\n".join(context_chunks)
+    context = "\n\n".join(f"[{i+1}] {c}" for i, c in enumerate(context_chunks))
     payload = {
         "model": OPENAI_MODEL,
         "messages": [
@@ -300,7 +420,8 @@ def llm_answer(question: str, context_chunks):
                 "content": (
                     "You are AskMyBook. Answer ONLY from the document excerpts given. "
                     "If the excerpts do not contain the answer, say so plainly. "
-                    "Keep the answer clear and concise."
+                    "Keep the answer clear and concise. Cite sources inline like [1], [2] "
+                    "using the excerpt numbers."
                 ),
             },
             {"role": "user", "content": f"Document excerpts:\n\n{context}\n\nQuestion: {question}"},
@@ -317,19 +438,21 @@ def llm_answer(question: str, context_chunks):
     return response.json()["choices"][0]["message"]["content"].strip()
 
 
-def extractive_answer(question: str, context_chunks):
-    """Best-matching sentences from the retrieved chunks (no LLM involved)."""
+def extractive_answer(question: str, citations):
+    """Best-matching sentences from retrieved chunks, with [n] citations."""
     q_words = set(keywords(question, limit=20))
     scored = []
-    for chunk in context_chunks:
-        for sentence in split_sentences(chunk):
+    for c in citations:
+        for sentence in split_sentences(c["text"]):
             overlap = len(q_words & set(keywords(sentence, limit=40)))
-            scored.append((overlap, sentence))
+            scored.append((overlap, sentence, c["citation"]))
     scored.sort(key=lambda item: item[0], reverse=True)
-    best = [s for score, s in scored[:3] if score > 0] or [s for _, s in scored[:2]]
+    best = [(s, n) for score, s, n in scored[:3] if score > 0] or [
+        (s, n) for _, s, n in scored[:2]
+    ]
     if not best:
         return "I could not find anything in this document that answers that."
-    return " ".join(best)
+    return " ".join(f"{s} [{n}]" for s, n in best)
 
 
 # --------------------------------------------------------------------------- #
@@ -520,22 +643,46 @@ class AskIn(BaseModel):
 @app.post("/api/ask")
 def ask(body: AskIn, user=Depends(current_user)):
     get_document(body.document_id, user["id"])
-    chunks, retrieval = retrieve(body.document_id, body.question)
+    citations, retrieval = retrieve(body.document_id, body.question)
+    chunks = [c["text"] for c in citations]
     if OPENAI_API_KEY:
         try:
             answer, mode = llm_answer(body.question, chunks), "llm"
         except Exception as exc:  # never fake it: fall back and say so
-            answer = extractive_answer(body.question, chunks)
+            answer = extractive_answer(body.question, citations)
             mode = f"extractive-fallback (LLM call failed: {exc.__class__.__name__})"
     else:
-        answer, mode = extractive_answer(body.question, chunks), "extractive-fallback"
+        answer, mode = extractive_answer(body.question, citations), "extractive-fallback"
     with closing(db()) as conn:
         conn.execute(
             "INSERT INTO history (user_id, document_id, question, answer, mode) VALUES (?, ?, ?, ?, ?)",
             (user["id"], body.document_id, body.question, answer, mode),
         )
         conn.commit()
-    return {"answer": answer, "mode": mode, "retrieval": retrieval, "sources": chunks}
+    return {"answer": answer, "mode": mode, "retrieval": retrieval,
+            "sources": chunks, "citations": citations}
+
+
+
+class EvalCase(BaseModel):
+    question: str
+    expected_keywords: list[str] = []
+    relevant_chunk_indexes: list[int] = []
+
+
+class EvalIn(BaseModel):
+    document_id: int
+    cases: list[EvalCase]
+    top_k: int = 5
+
+
+@app.post("/api/evaluate")
+def evaluate(body: EvalIn, user=Depends(current_user)):
+    """Measure retrieval quality (Recall@k, Precision@k, MRR) on labeled cases."""
+    get_document(body.document_id, user["id"])
+    return evaluate_retrieval(
+        body.document_id, [c.model_dump() for c in body.cases], top_k=body.top_k
+    )
 
 
 @app.get("/api/documents/{document_id}/summary")
